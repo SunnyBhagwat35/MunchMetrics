@@ -1,0 +1,42 @@
+{
+  "expo": {
+    "name": "Momo Tally",
+    "slug": "momo-tally",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "dark",
+    "ios": {
+      "supportsTablet": false,
+      "bundleIdentifier": "com.example.momotally"
+    },
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#12100E",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false,
+      "package": "com.example.momotally"
+    },
+    "plugins": [
+      "expo-router",
+      "expo-sqlite",
+      "expo-font"
+    ],
+    "scheme": "momotally",
+    "backgroundColor": "#12100E",
+    "extra": {
+      "router": {
+        "asyncRoutes": {
+          "web": true
+        }
+      },
+      "eas": {
+        "projectId": "bb96f22a-2a33-4d07-b072-329dbd5410f1"
+      }
+    },
+    "owner": "sunnybhagwat"
+  }
+}
