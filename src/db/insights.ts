@@ -19,6 +19,12 @@ export interface Insights {
   qty: number;
   /** Days in the range that had at least one sale. */
   activeDays: number;
+  /** Orders placed in the range. Sales made before orders existed are in `revenue` but not here. */
+  orders: number;
+  /** Money from those orders (the figure to divide by `orders` for an average). */
+  orderRevenue: number;
+  /** Items in those orders. */
+  orderQty: number;
   bySection: { section: string; qty: number; revenue: number }[];
   /** Every item sold in the range, highest revenue first. */
   byItem: ItemStat[];
@@ -37,9 +43,14 @@ const RANGE = 'voided = 0 AND day >= ? AND day <= ?';
 
 export async function getInsights(db: Db, from: string, to: string): Promise<Insights> {
   const params = [from, to];
-  const [totals, sectionRows, itemRows, hourRows, dayRows, menu] = await Promise.all([
+  const [totals, orderTotals, sectionRows, itemRows, hourRows, dayRows, menu] = await Promise.all([
     db.getFirstAsync<{ qty: number; revenue: number; days: number }>(
       `SELECT COUNT(*) AS qty, COALESCE(SUM(price), 0) AS revenue, COUNT(DISTINCT day) AS days FROM sales WHERE ${RANGE}`,
+      params
+    ),
+    db.getFirstAsync<{ orders: number; revenue: number; qty: number }>(
+      `SELECT COUNT(DISTINCT order_id) AS orders, COALESCE(SUM(price), 0) AS revenue, COUNT(*) AS qty
+       FROM sales WHERE ${RANGE} AND order_id IS NOT NULL`,
       params
     ),
     db.getAllAsync<{ section: string; qty: number; revenue: number }>(
@@ -133,6 +144,9 @@ export async function getInsights(db: Db, from: string, to: string): Promise<Ins
     revenue: totals?.revenue ?? 0,
     qty: totals?.qty ?? 0,
     activeDays: totals?.days ?? 0,
+    orders: orderTotals?.orders ?? 0,
+    orderRevenue: orderTotals?.revenue ?? 0,
+    orderQty: orderTotals?.qty ?? 0,
     bySection: sectionRows,
     byItem,
     byHour,

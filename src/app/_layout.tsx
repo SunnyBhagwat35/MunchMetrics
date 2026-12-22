@@ -38,6 +38,8 @@ export default function RootLayout() {
     );
   }
 
+  // The file keeps the app's first name on purpose: renaming it would start
+  // installed phones on a new, empty database.
   return (
     <SQLiteProvider databaseName="momo-tally.db" onInit={migrate} onError={setDbError}>
       <StatusBar style="light" />

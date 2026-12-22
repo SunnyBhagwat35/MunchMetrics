@@ -87,8 +87,14 @@ export function hourLabel(h: number): string {
   return `${base}${suffix}`;
 }
 
-export function formatDateTime(ms: number): string {
+/** "6:05 pm" */
+export function formatTime(ms: number): string {
   const d = new Date(ms);
   const h = d.getHours();
-  return `${d.getDate()} ${MONTHS[d.getMonth()]}, ${h % 12 === 0 ? 12 : h % 12}:${pad(d.getMinutes())} ${h < 12 ? 'am' : 'pm'}`;
+  return `${h % 12 === 0 ? 12 : h % 12}:${pad(d.getMinutes())} ${h < 12 ? 'am' : 'pm'}`;
+}
+
+export function formatDateTime(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getDate()} ${MONTHS[d.getMonth()]}, ${formatTime(ms)}`;
 }

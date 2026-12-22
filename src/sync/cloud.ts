@@ -26,7 +26,7 @@ const READ_TIMEOUT_MS = 30_000;
 /** Day documents per batch. Well under Firestore's batch limits even on very busy days. */
 const DAYS_PER_BATCH = 20;
 /**
- * A Firestore document can hold about 1 MiB. One sale is roughly 250 bytes, so a
+ * A Firestore document can hold about 1 MiB. One sale is roughly 300 bytes, so a
  * day document is safe up to a few thousand sales; stop with a clear message
  * well before the hard limit instead of failing with an opaque server error.
  */

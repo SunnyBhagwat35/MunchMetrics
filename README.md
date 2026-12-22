@@ -1,10 +1,10 @@
-# Momo Tally
+# Munch Metrics
 
-Tap-to-tally sales counter for a food stall. The tally screen is laid out like the printed menu; every tap is one item sold. Sales are stored on the phone (SQLite) and backed up to Firebase in one batch, once in a while.
+Order and sales counter for a food stall. The tally screen is laid out like the printed menu: tap the items a customer wants, press **Place order**, and the next order starts. Sales are stored on the phone (SQLite) and backed up to Firebase in one batch, once in a while.
 
-| Tally | Insights |
-|---|---|
-| ![Tally screen](docs/tally.png) | ![Insights screen](docs/insights.png) |
+| Tally | Orders | Insights |
+|---|---|---|
+| ![Tally screen](docs/tally.png) | ![Orders screen](docs/orders.png) | ![Insights screen](docs/insights.png) |
 
 Screenshots are from a browser build of this code at phone size, used for testing.
 
@@ -29,13 +29,17 @@ npm test            # data-layer tests against real SQLite (Node 22.13+)
 
 ## Using the app
 
-- **Tally tab** – tap an item = 1 sold. Momos have separate Half and Full buttons. Press and hold a button to remove one. **Undo** removes the last tap of the day.
-- **Insights tab** – Day / Week / Month. Total sales, items sold, split by section, busy hours, sales by day, best and slowest sellers, every item with its Half/Full split, and items not sold.
+- **Tally tab** – tap an item to add one to the order you are building; the bar at the bottom shows its number, item count and total. Momos have separate Half and Full buttons. Press and hold a button to take one back out, **Undo** removes the last tap, **Clear** empties the order. **Place order** records the sale and starts the next order.
+- **Orders tab** – every order placed on a day, newest first, with its time, items and total. **Remove order** takes a wrong or cancelled order out of the sales.
+- **Insights tab** – Day / Week / Month. Total sales, items sold, orders, average per order, split by section, busy hours, sales by day, best and slowest sellers, every item with its Half/Full split, and items not sold.
 - **More tab** – cloud backup, and **Edit menu** (change prices, add items, hide items).
 
 Things worth knowing:
 
-- There are no "orders". One tap is one item, so there is an item count but no order count.
+- Nothing counts as sold until **Place order** is pressed. The order being built is saved on the phone, so closing the app does not lose it, but it is not in the totals or the backup until it is placed.
+- Order numbers start again from 1 each day. A removed order's number is not reused.
+- A placed order cannot be edited. To fix one, remove it on the Orders tab and place it again.
+- Sales recorded before the app tracked orders still count as sales, but they do not belong to an order.
 - A price change never alters past sales; each sale stores the price it was sold at.
 - A day runs midnight to midnight on the phone's clock. If the stall trades past midnight, those sales count toward the next day.
 - Uninstalling the app deletes the local database. Back up first.
@@ -54,10 +58,10 @@ Things worth knowing:
 
 ### How sync works
 
-- Every tap is written to SQLite immediately with `synced = 0`.
-- A backup uploads **one document per changed day** to `users/{uid}/days/{YYYY-MM-DD}`, containing that day's sales. The menu goes to `users/{uid}/config/menu` when it has been edited.
+- Every tap is written to SQLite immediately, into the order being built. Placing the order turns its items into sales with `synced = 0`.
+- A backup uploads **one document per changed day** to `users/{uid}/days/{YYYY-MM-DD}`, containing that day's sales. Each sale carries its order id and number, so orders are backed up and restored with the sales. The menu goes to `users/{uid}/config/menu` when it has been edited.
 - Backup runs when you press **Back up now**, and by itself when the app is opened or brought to the foreground (at most once an hour, only if something changed and you are signed in).
-- Removing a sale later marks that day as changed, and the day's document is uploaded again without it.
+- Removing an order later marks that day as changed, and the day's document is uploaded again without it.
 - **Restore from cloud** adds sales that are missing on the phone. It never overwrites or deletes local sales, so it is safe to run twice. "Sales + menu" also replaces the phone's menu with the saved one.
 - Offline: backup fails after 20 seconds with a message, nothing is marked as sent, and the next attempt sends it.
 
@@ -81,26 +85,35 @@ npx eas-cli@latest build -p android --profile preview
 
 Install the APK from the link EAS gives you.
 
+### Names that still say "momo tally"
+
+The app was first called Momo Tally. The name shown on the phone is now Munch Metrics, but these were left alone on purpose:
+
+- `slug` in `app.json` (`momo-tally`) is the Expo project the builds belong to. Change it only together with the project on expo.dev.
+- `android.package`, `ios.bundleIdentifier` and the database file name `momo-tally.db` identify the installed app and its data. Changing them on a phone already in use starts it with an empty database.
+
 ### Updating and rolling back
 
 - Installing a newer APK over the old one keeps the database.
 - Before installing any update: **Back up now**, and keep the previous APK file.
 - If an update misbehaves, reinstall the previous APK over it. This works as long as the update did not change the database schema. If it did (see below), uninstall, install the old APK, sign in and **Restore from cloud**.
-- Schema changes go in `src/db/schema.ts` as a new `if (version < 2) { ... }` block. Never edit `SCHEMA_V1`; phones in use have already run it.
+- Schema changes go in `src/db/schema.ts` as a new `SCHEMA_V3` and an `if (version < 3 ...) { ... }` block. Never edit `SCHEMA_V1` or `SCHEMA_V2`; phones in use have already run them.
+- The orders update is schema version 2. It only adds columns and a table, and the first version's code still reads and writes the upgraded database, so reinstalling the first APK over it does not lose sales. Items left in an unplaced order would not be visible to the old version.
 
 ## Project layout
 
 ```
 src/app/            screens (Expo Router)
-  (tabs)/index.tsx      Tally
+  (tabs)/index.tsx      Tally: build an order, place it
+  (tabs)/orders.tsx     Orders: the day's orders, remove one
   (tabs)/insights.tsx   Insights
   (tabs)/settings.tsx   More: backup + link to menu editor
   menu-editor.tsx       Edit menu
-src/db/             SQLite: schema, menu seed, sales, insights queries
+src/db/             SQLite: schema, menu seed, orders (open order + placed orders), sales, insights queries
 src/sync/           dayDocs.ts (SQLite <-> cloud documents), cloud.ts (Firebase calls), firebase.ts (config)
 src/components/     Card, Button, BarChart
 src/lib/            dates, rupee formatting
-tests/              data-layer tests (menu seed, tally, insights, sync, restore)
+tests/              data-layer tests (menu seed, orders, upgrade, insights, sync, restore)
 firestore.rules     security rules to publish in the Firebase console
 ```
 
@@ -110,13 +123,14 @@ The starting menu is in `src/db/menuSeed.ts`. It is only read on first launch; a
 
 Tested here:
 
-- `npm run typecheck` and `npm test` pass (11 tests: menu seed and prices, tap/remove/undo, insights maths, price-change history, sync document building, tap-during-upload, account switch, restore, menu restore).
+- `npm run lint`, `npm run typecheck` and `npm test` pass (15 tests: menu seed and prices, building and placing orders, remove/undo/clear, removing an order, upgrading a phone from the first version, insights maths, price-change history, sync document building, tap-during-upload, account switch, restore, old backups, menu restore).
 - The Android JavaScript bundle builds with `expo export`.
 - An EAS Android build with the `preview` profile completes and produces an APK.
-- A browser build was driven at phone size: taps, press-and-hold, undo, 25 rapid taps, adding an item, editing a price, and insights totals all matched.
+- A browser build was driven at phone size: building two orders and placing them, a tap made straight after placing, press-and-hold, undo, the open order surviving a reload, the Orders list and the order figures on Insights all matched.
 
 Not tested:
 
 - Running on a physical Android or iOS phone (haptics, keyboard behaviour, safe areas, tab bar).
 - Sign-in, backup and restore against a real Firebase project. The document building and restore logic is unit-tested; the Firebase calls themselves are not.
 - Installing and running the EAS-built APK on a phone.
+- The **Clear** and **Remove order** confirmation dialogs. They are native dialogs that a browser build does not show; the database code behind them is unit-tested.

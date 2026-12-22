@@ -4,9 +4,21 @@ import { test } from 'node:test';
 import { getInsights } from '../src/db/insights';
 import { getKv, KV } from '../src/db/kv';
 import { groupMenu, loadMenu, saveItem, setItemActive, validateDraft } from '../src/db/menu';
-import { dayCounts, dayTotals, recordSale, voidLastSale } from '../src/db/sales';
+import {
+  addToCart,
+  cartSummary,
+  clearCart,
+  dayOrderCount,
+  dayOrders,
+  nextOrderNumber,
+  placeOrder,
+  removeFromCart,
+  voidOrder,
+  type PlacedOrder,
+} from '../src/db/orders';
+import { dayTotals } from '../src/db/sales';
 import { migrate } from '../src/db/schema';
-import type { Db, MenuItem } from '../src/db/types';
+import type { Db, MenuItem, Variant } from '../src/db/types';
 import { addDays, dayKey, daysInRange, hourLabel, periodRange, shiftPeriod } from '../src/lib/date';
 import { inr } from '../src/lib/format';
 import {
@@ -40,6 +52,13 @@ const at = (day: string, hour: number, minute = 0) => {
   const [y, m, d] = day.split('-').map(Number);
   return new Date(y, m - 1, d, hour, minute);
 };
+/** Sell one item as its own order, through the same path the app uses. */
+async function sell(db: Db, item: MenuItem, v: Variant, when: Date): Promise<PlacedOrder> {
+  await addToCart(db, item, v, when);
+  const order = await placeOrder(db, when);
+  assert.ok(order, 'order was placed');
+  return order;
+}
 
 test('migrate seeds the printed menu once', async () => {
   const { db, menu } = await freshDb();
@@ -81,36 +100,158 @@ test('menu groups into the same layout as the card', async () => {
   );
 });
 
-test('taps are counted and can be removed', async () => {
+test('orders: items wait in the open order until it is placed', async () => {
   const { db, menu } = await freshDb();
   const day = '2026-12-19';
   const veg = find(menu, 'Veg Steam Momos');
   const half = variant(veg, 'Half');
   const full = variant(veg, 'Full');
   const aloo = find(menu, 'Aloo Tikki Burger');
+  const burger = aloo.variants[0];
 
-  await recordSale(db, veg, half, at(day, 18, 5));
-  await recordSale(db, veg, half, at(day, 18, 6));
-  await recordSale(db, veg, full, at(day, 19, 0));
-  await recordSale(db, aloo, aloo.variants[0], at(day, 19, 30));
+  // First customer: three items, then "Place order".
+  await addToCart(db, veg, half, at(day, 18, 5));
+  await addToCart(db, veg, half, at(day, 18, 5));
+  await addToCart(db, aloo, burger, at(day, 18, 6));
+  assert.deepEqual(await cartSummary(db), { counts: { [half.id]: 2, [burger.id]: 1 }, qty: 3, total: 45 + 45 + 39 });
+  // Nothing is sold until the order is placed.
+  assert.deepEqual(await dayTotals(db, day), { qty: 0, revenue: 0 });
+  assert.equal(await dayOrderCount(db, day), 0);
+  assert.equal(await nextOrderNumber(db, day), 1);
 
-  assert.deepEqual(await dayCounts(db, day), { [half.id]: 2, [full.id]: 1, [aloo.variants[0].id]: 1 });
-  assert.deepEqual(await dayTotals(db, day), { qty: 4, revenue: 45 + 45 + 90 + 39 });
+  const first = await placeOrder(db, at(day, 18, 7));
+  assert.deepEqual([first?.number, first?.qty, first?.total, first?.day], [1, 3, 129, day]);
+  assert.deepEqual(await cartSummary(db), { counts: {}, qty: 0, total: 0 }); // a new order starts empty
+  assert.deepEqual(await dayTotals(db, day), { qty: 3, revenue: 129 });
 
-  // Long-press on Half removes one Half, not the latest sale overall.
-  const removed = await voidLastSale(db, day, half.id);
-  assert.equal(removed?.itemName, 'Veg Steam Momos');
-  assert.equal(removed?.variantLabel, 'Half');
-  assert.equal((await dayCounts(db, day))[half.id], 1);
+  // Second customer: one item.
+  await addToCart(db, veg, full, at(day, 18, 20));
+  const second = await placeOrder(db, at(day, 18, 21));
+  assert.deepEqual([second?.number, second?.qty, second?.total], [2, 1, 90]);
 
-  // Undo removes the latest sale of the day (the burger).
-  const undone = await voidLastSale(db, day);
-  assert.equal(undone?.itemName, 'Aloo Tikki Burger');
-  assert.deepEqual(await dayTotals(db, day), { qty: 2, revenue: 45 + 90 });
+  assert.equal(await dayOrderCount(db, day), 2);
+  assert.deepEqual(await dayTotals(db, day), { qty: 4, revenue: 219 });
 
-  // Nothing to remove on another day or for an untouched button.
-  assert.equal(await voidLastSale(db, '2026-12-18'), null);
-  assert.equal(await voidLastSale(db, day, aloo.variants[0].id), null);
+  // The order list is newest first, with items grouped per button.
+  const orders = await dayOrders(db, day);
+  assert.deepEqual(
+    orders.map((o) => [o.number, o.qty, o.total, o.placedAt]),
+    [
+      [2, 1, 90, at(day, 18, 21).getTime()],
+      [1, 3, 129, at(day, 18, 7).getTime()],
+    ]
+  );
+  assert.deepEqual(orders[1].lines, [
+    { itemName: 'Veg Steam Momos', variantLabel: 'Half', qty: 2, amount: 90 },
+    { itemName: 'Aloo Tikki Burger', variantLabel: '', qty: 1, amount: 39 },
+  ]);
+
+  // Placing with nothing in the order does nothing.
+  assert.equal(await placeOrder(db, at(day, 19)), null);
+  assert.equal(await dayOrderCount(db, day), 2);
+
+  // Numbers start again from 1 the next day.
+  const next = await sell(db, aloo, burger, at('2026-12-20', 11));
+  assert.equal(next.number, 1);
+  assert.equal(await dayOrderCount(db, day), 2);
+});
+
+test('orders: remove one, undo and clear work on the open order only', async () => {
+  const { db, menu } = await freshDb();
+  const day = '2026-12-19';
+  const veg = find(menu, 'Veg Steam Momos');
+  const half = variant(veg, 'Half');
+  const aloo = find(menu, 'Aloo Tikki Burger');
+  const burger = aloo.variants[0];
+
+  const placed = await sell(db, veg, half, at(day, 17));
+
+  await addToCart(db, veg, half, at(day, 18, 1));
+  await addToCart(db, veg, half, at(day, 18, 2));
+  await addToCart(db, aloo, burger, at(day, 18, 3));
+
+  // Press and hold on Half removes one Half, not the latest tap overall.
+  const removed = await removeFromCart(db, half.id);
+  assert.deepEqual(removed, { itemName: 'Veg Steam Momos', variantLabel: 'Half', price: 45 });
+  assert.deepEqual((await cartSummary(db)).counts, { [half.id]: 1, [burger.id]: 1 });
+
+  // Undo removes the latest tap (the burger).
+  assert.equal((await removeFromCart(db))?.itemName, 'Aloo Tikki Burger');
+  assert.deepEqual(await cartSummary(db), { counts: { [half.id]: 1 }, qty: 1, total: 45 });
+
+  // Nothing to remove for an untouched button.
+  assert.equal(await removeFromCart(db, burger.id), null);
+
+  assert.equal(await clearCart(db), 1);
+  assert.equal(await removeFromCart(db), null);
+  assert.equal(await clearCart(db), 0);
+
+  // None of that touched the order already placed.
+  assert.deepEqual(await dayTotals(db, day), { qty: 1, revenue: 45 });
+  assert.equal((await dayOrders(db, day))[0].id, placed.id);
+});
+
+test('orders: a removed order leaves the totals and its number is not reused', async () => {
+  const { db, menu } = await freshDb();
+  const day = '2026-12-19';
+  const veg = find(menu, 'Veg Steam Momos');
+  const aloo = find(menu, 'Aloo Tikki Burger');
+
+  await sell(db, aloo, aloo.variants[0], at(day, 18));
+  await addToCart(db, veg, variant(veg, 'Half'), at(day, 18, 30));
+  await addToCart(db, veg, variant(veg, 'Full'), at(day, 18, 30));
+  const wrong = await placeOrder(db, at(day, 18, 31));
+  assert.equal(wrong?.number, 2);
+
+  assert.deepEqual(await voidOrder(db, wrong.id), { number: 2, qty: 2, total: 135 });
+  assert.equal(await voidOrder(db, wrong.id), null); // already removed
+  assert.equal(await voidOrder(db, 'no-such-order'), null);
+
+  assert.deepEqual(await dayTotals(db, day), { qty: 1, revenue: 39 });
+  assert.equal(await dayOrderCount(db, day), 1);
+  assert.deepEqual(
+    (await dayOrders(db, day)).map((o) => o.number),
+    [1]
+  );
+  const ins = await getInsights(db, day, day);
+  assert.deepEqual([ins.qty, ins.revenue, ins.orders, ins.orderRevenue], [1, 39, 1, 39]);
+
+  const next = await sell(db, aloo, aloo.variants[0], at(day, 19));
+  assert.equal(next.number, 3);
+});
+
+test('upgrade: a phone on the first version keeps its sales and gains orders', async () => {
+  const db = openTestDb();
+  await migrate(db, 1);
+  // A sale exactly as the first version of the app stored it.
+  await db.runAsync(
+    `INSERT INTO sales (id, variant_id, item_id, item_name, variant_label, section, price, sold_at, day, hour, voided, synced, updated_at)
+     VALUES ('old1', 'aloo-tikki-burger:one', 'aloo-tikki-burger', 'Aloo Tikki Burger', '', 'Burgers', 39, ?, '2026-12-19', 18, 0, 1, ?)`,
+    [at('2026-12-19', 18).getTime(), at('2026-12-19', 18).getTime()]
+  );
+
+  await migrate(db);
+  await migrate(db); // a later launch must not run the upgrade twice
+  const menu = await loadMenu(db);
+  assert.equal(menu.length, 27);
+
+  const aloo = find(menu, 'Aloo Tikki Burger');
+  const order = await sell(db, aloo, aloo.variants[0], at('2026-12-19', 19));
+  assert.equal(order.number, 1);
+
+  // The old sale still counts as a sale, but it is not an order.
+  const ins = await getInsights(db, '2026-12-19', '2026-12-19');
+  assert.deepEqual([ins.qty, ins.revenue, ins.orders, ins.orderRevenue, ins.orderQty], [2, 78, 1, 39, 1]);
+  assert.equal((await dayOrders(db, '2026-12-19')).length, 1);
+  assert.equal(await countUnsynced(db), 1); // only the new sale needs uploading
+
+  // Rolling back: the first version's own insert still works on the upgraded database.
+  await db.runAsync(
+    `INSERT INTO sales (id, variant_id, item_id, item_name, variant_label, section, price, sold_at, day, hour, voided, synced, updated_at)
+     VALUES ('old2', 'aloo-tikki-burger:one', 'aloo-tikki-burger', 'Aloo Tikki Burger', '', 'Burgers', 39, ?, '2026-12-19', 20, 0, 0, ?)`,
+    [at('2026-12-19', 20).getTime(), at('2026-12-19', 20).getTime()]
+  );
+  assert.deepEqual(await dayTotals(db, '2026-12-19'), { qty: 3, revenue: 117 });
 });
 
 test('insights: totals, split, best/worst, hours and days', async () => {
@@ -121,13 +262,13 @@ test('insights: totals, split, best/worst, hours and days', async () => {
   const d1 = '2026-12-14'; // Monday
   const d2 = '2026-12-16';
 
-  for (let i = 0; i < 5; i++) await recordSale(db, veg, variant(veg, 'Half'), at(d1, 18, i));
-  for (let i = 0; i < 3; i++) await recordSale(db, veg, variant(veg, 'Full'), at(d1, 19, i));
-  for (let i = 0; i < 2; i++) await recordSale(db, chicken, chicken.variants[0], at(d2, 19, i));
-  await recordSale(db, mojito, mojito.variants[0], at(d2, 21, 0));
-  // A removed tap must not show up anywhere.
-  await recordSale(db, mojito, mojito.variants[0], at(d2, 21, 1));
-  await voidLastSale(db, d2);
+  for (let i = 0; i < 5; i++) await sell(db, veg, variant(veg, 'Half'), at(d1, 18, i));
+  for (let i = 0; i < 3; i++) await sell(db, veg, variant(veg, 'Full'), at(d1, 19, i));
+  for (let i = 0; i < 2; i++) await sell(db, chicken, chicken.variants[0], at(d2, 19, i));
+  await sell(db, mojito, mojito.variants[0], at(d2, 21, 0));
+  // A removed order must not show up anywhere.
+  const mistake = await sell(db, mojito, mojito.variants[0], at(d2, 21, 1));
+  await voidOrder(db, mistake.id);
 
   const week = periodRange('week', d2);
   assert.deepEqual([week.from, week.to], ['2026-12-14', '2026-12-20']);
@@ -137,6 +278,8 @@ test('insights: totals, split, best/worst, hours and days', async () => {
   assert.equal(ins.qty, 11);
   assert.equal(ins.revenue, vegRevenue + 2 * 69 + 49);
   assert.equal(ins.activeDays, 2);
+  assert.equal(ins.orders, 11); // sell() places each item as its own order
+  assert.equal(ins.orderRevenue, ins.revenue);
 
   assert.deepEqual(ins.bySection, [
     { section: 'Momos', qty: 8, revenue: vegRevenue },
@@ -175,7 +318,7 @@ test('insights: totals, split, best/worst, hours and days', async () => {
   const names = ['Salted Fries', 'Peri Peri Fries', 'Cheese Fries', 'Blue Lagoon'];
   for (let n = 0; n < names.length; n++) {
     const item = find(menu, names[n]);
-    for (let k = 0; k < n + 3; k++) await recordSale(db, item, item.variants[0], at(d2, 17, k));
+    for (let k = 0; k < n + 3; k++) await sell(db, item, item.variants[0], at(d2, 17, k));
   }
   const busy = await getInsights(db, week.from, week.to);
   assert.deepEqual(
@@ -206,7 +349,7 @@ test('price edits do not rewrite past sales; hidden items leave the tally', asyn
   const { db, menu } = await freshDb();
   const day = '2026-12-19';
   const fries = find(menu, 'Salted Fries');
-  await recordSale(db, fries, fries.variants[0], at(day, 17));
+  await sell(db, fries, fries.variants[0], at(day, 17));
 
   await saveItem(db, {
     id: fries.id,
@@ -217,7 +360,7 @@ test('price edits do not rewrite past sales; hidden items leave the tally', asyn
   });
   const updated = find(await loadMenu(db), 'Salted Fries');
   assert.equal(updated.variants[0].price, 65);
-  await recordSale(db, updated, updated.variants[0], at(day, 18));
+  await sell(db, updated, updated.variants[0], at(day, 18));
   assert.deepEqual(await dayTotals(db, day), { qty: 2, revenue: 59 + 65 });
   assert.equal(await getKv(db, KV.menuDirty), '1');
 
@@ -262,9 +405,9 @@ test('sync: one document per changed day, re-sent only when it changes', async (
   const d1 = '2026-12-10';
   const d2 = '2026-12-11';
 
-  await recordSale(db, veg, half, at(d1, 18));
-  await recordSale(db, veg, half, at(d1, 19));
-  await recordSale(db, veg, variant(veg, 'Full'), at(d2, 20));
+  await sell(db, veg, half, at(d1, 18));
+  const later = await sell(db, veg, half, at(d1, 19));
+  await sell(db, veg, variant(veg, 'Full'), at(d2, 20));
   assert.equal(await countUnsynced(db), 3);
 
   const cutoff = Date.now() + 1000;
@@ -287,9 +430,9 @@ test('sync: one document per changed day, re-sent only when it changes', async (
   assert.equal(await countUnsynced(db), 0);
   assert.deepEqual(await buildDirtyDayDocs(db, Date.now() + 1000), []);
 
-  // Removing a sale after it was synced makes just that day dirty again,
-  // and the re-sent document no longer contains the removed sale.
-  await voidLastSale(db, d1);
+  // Removing an order after it was synced makes just that day dirty again,
+  // and the re-sent document no longer contains its sales.
+  await voidOrder(db, later.id);
   const again = await buildDirtyDayDocs(db, Date.now() + 1000);
   assert.deepEqual(
     again.map((d) => [d.day, d.count, d.revenue]),
@@ -303,10 +446,10 @@ test('sync: a tap made while an upload is running is not marked as sent', async 
   const day = '2026-12-19';
   const t0 = at(day, 18).getTime();
 
-  await recordSale(db, aloo, aloo.variants[0], new Date(t0));
+  await sell(db, aloo, aloo.variants[0], new Date(t0));
   const cutoff = t0 + 1;
   const docs = await buildDirtyDayDocs(db, cutoff);
-  await recordSale(db, aloo, aloo.variants[0], new Date(t0 + 5000)); // tapped mid-upload
+  await sell(db, aloo, aloo.variants[0], new Date(t0 + 5000)); // tapped mid-upload
   await markDaysSynced(
     db,
     docs.map((d) => d.day),
@@ -324,8 +467,8 @@ test('sync: a tap made while an upload is running is not marked as sent', async 
 test('sync: signing in to a different account re-uploads everything', async () => {
   const { db, menu } = await freshDb();
   const aloo = find(menu, 'Aloo Tikki Burger');
-  await recordSale(db, aloo, aloo.variants[0], at('2026-12-10', 18));
-  await recordSale(db, aloo, aloo.variants[0], at('2026-12-11', 18));
+  await sell(db, aloo, aloo.variants[0], at('2026-12-10', 18));
+  await sell(db, aloo, aloo.variants[0], at('2026-12-11', 18));
 
   assert.equal(await resetSyncStateIfAccountChanged(db, 'user-a'), false); // first account: nothing to reset
   const cutoff = Date.now();
@@ -345,9 +488,9 @@ test('restore: rebuilds a new phone from cloud documents and is safe to repeat',
   const source = await freshDb();
   const veg = find(source.menu, 'Veg Steam Momos');
   const cola = find(source.menu, 'Blue Lagoon');
-  await recordSale(source.db, veg, variant(veg, 'Full'), at('2026-12-17', 18));
-  await recordSale(source.db, cola, cola.variants[0], at('2026-12-18', 20));
-  await recordSale(source.db, cola, cola.variants[0], at('2026-12-18', 21));
+  await sell(source.db, veg, variant(veg, 'Full'), at('2026-12-17', 18));
+  await sell(source.db, cola, cola.variants[0], at('2026-12-18', 20));
+  await sell(source.db, cola, cola.variants[0], at('2026-12-18', 21));
   // JSON round trip stands in for Firestore storage.
   const docs = JSON.parse(JSON.stringify(await buildDirtyDayDocs(source.db, Date.now() + 1000)));
 
@@ -363,6 +506,55 @@ test('restore: rebuilds a new phone from cloud documents and is safe to repeat',
   assert.equal(b.qty, 3);
   assert.deepEqual(b.byHour, a.byHour);
   assert.deepEqual(b.byItem, a.byItem);
+
+  // Orders come back exactly as they were: same ids, numbers, times and items.
+  assert.equal(b.orders, 3);
+  assert.deepEqual(await dayOrders(target.db, '2026-12-18'), await dayOrders(source.db, '2026-12-18'));
+  assert.deepEqual(
+    (await dayOrders(target.db, '2026-12-18')).map((o) => o.number),
+    [2, 1]
+  );
+  // The next order on a restored day continues the numbering.
+  assert.equal(await nextOrderNumber(target.db, '2026-12-18'), 3);
+});
+
+test('sync: an order travels inside its day document; old backups restore without orders', async () => {
+  const { db, menu } = await freshDb();
+  const veg = find(menu, 'Veg Steam Momos');
+  const aloo = find(menu, 'Aloo Tikki Burger');
+  const day = '2026-12-12';
+
+  await addToCart(db, veg, variant(veg, 'Half'), at(day, 18));
+  await addToCart(db, aloo, aloo.variants[0], at(day, 18));
+  const order = await placeOrder(db, at(day, 18, 1));
+  // Items still in the open order are not sold yet, so they are not uploaded.
+  await addToCart(db, aloo, aloo.variants[0], at(day, 18, 5));
+
+  const [doc] = await buildDirtyDayDocs(db, Date.now() + 1000);
+  assert.deepEqual([doc.count, doc.revenue], [2, 84]);
+  assert.deepEqual(
+    doc.sales.map((s) => [s.name, s.orderId, s.orderNo]),
+    [
+      ['Veg Steam Momos', order?.id, 1],
+      ['Aloo Tikki Burger', order?.id, 1],
+    ]
+  );
+
+  // A backup written before orders existed has no order fields.
+  const oldDoc = {
+    day: '2026-12-05',
+    sales: [{ id: 'legacy1', variantId: 'aloo-tikki-burger:one', itemId: 'aloo-tikki-burger', name: 'Aloo Tikki Burger', label: '', section: 'Burgers', price: 39, soldAt: at('2026-12-05', 18).getTime(), hour: 18 }],
+  };
+  const target = await freshDb();
+  assert.equal(await applyDayDocs(target.db, [oldDoc, JSON.parse(JSON.stringify(doc))]), 3);
+  const ins = await getInsights(target.db, '2026-12-01', '2026-12-31');
+  assert.deepEqual([ins.qty, ins.revenue, ins.orders, ins.orderRevenue, ins.orderQty], [3, 123, 1, 84, 2]);
+  assert.deepEqual(await dayOrders(target.db, '2026-12-05'), []);
+  // A sale without an order is uploaded without order fields (Firestore rejects undefined values).
+  await target.db.runAsync("UPDATE sales SET synced = 0 WHERE id = 'legacy1'", []);
+  const [legacy] = await buildDirtyDayDocs(target.db, Date.now() + 1000);
+  assert.equal('orderId' in legacy.sales[0], false);
+  assert.equal('orderNo' in legacy.sales[0], false);
 });
 
 test('restore: menu round-trips, and a broken cloud menu changes nothing', async () => {

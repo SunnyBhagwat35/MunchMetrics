@@ -123,6 +123,15 @@ function Report({ data, mode }: { data: Insights; mode: PeriodMode }) {
         ) : null}
       </View>
 
+      {/* Sales made before the app tracked orders have none, so this row only shows once there are orders. */}
+      {data.orders > 0 ? (
+        <View style={styles.stats}>
+          <Stat label="Orders" value={String(data.orders)} />
+          <Stat label="Avg per order" value={inr(data.orderRevenue / data.orders)} />
+          <Stat label="Items / order" value={itemsPerOrder(data)} />
+        </View>
+      ) : null}
+
       <Card title="By section">
         {data.bySection.map((s) => (
           <View key={s.section} style={styles.sectionRow}>
@@ -183,6 +192,12 @@ function Report({ data, mode }: { data: Insights; mode: PeriodMode }) {
       ) : null}
     </>
   );
+}
+
+function itemsPerOrder(data: Insights): string {
+  // Only items that belong to an order; older sales without one are left out of the average.
+  const items = data.orderQty / data.orders;
+  return Number.isInteger(items) ? String(items) : items.toFixed(1);
 }
 
 /** Trim the 24-hour series to the hours the stall was actually selling, with an hour of padding. */

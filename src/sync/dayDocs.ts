@@ -20,6 +20,9 @@ export interface CloudSale {
   price: number;
   soldAt: number;
   hour: number;
+  /** Order the sale belongs to. Left out for sales made before orders existed. */
+  orderId?: string;
+  orderNo?: number;
 }
 
 export interface DayDoc {
@@ -85,8 +88,10 @@ export async function buildDirtyDayDocs(db: Db, cutoff: number): Promise<DayDoc[
       price: number;
       sold_at: number;
       hour: number;
+      order_id: string | null;
+      order_no: number | null;
     }>(
-      `SELECT id, variant_id, item_id, item_name, variant_label, section, price, sold_at, hour
+      `SELECT id, variant_id, item_id, item_name, variant_label, section, price, sold_at, hour, order_id, order_no
        FROM sales WHERE day = ? AND voided = 0 ORDER BY sold_at, rowid`,
       [day]
     );
@@ -100,6 +105,8 @@ export async function buildDirtyDayDocs(db: Db, cutoff: number): Promise<DayDoc[
       price: r.price,
       soldAt: r.sold_at,
       hour: r.hour,
+      // Firestore rejects undefined values, so the order fields are added only when present.
+      ...(r.order_id ? { orderId: r.order_id, orderNo: r.order_no ?? 0 } : {}),
     }));
     docs.push({
       day,
@@ -156,10 +163,14 @@ export async function applyDayDocs(db: Db, docs: unknown[]): Promise<number> {
       for (const s of doc.sales) {
         if (!isCloudSale(s)) continue;
         const hour = typeof s.hour === 'number' ? s.hour : new Date(s.soldAt).getHours();
+        // Backups made before orders existed have no order fields; those sales come back without an order.
+        const orderId = typeof s.orderId === 'string' && s.orderId ? s.orderId : null;
+        const orderNo = orderId && typeof s.orderNo === 'number' && Number.isFinite(s.orderNo) ? Math.round(s.orderNo) : null;
         await db.runAsync(
           `INSERT OR IGNORE INTO sales
-             (id, variant_id, item_id, item_name, variant_label, section, price, sold_at, day, hour, voided, synced, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?)`,
+             (id, variant_id, item_id, item_name, variant_label, section, price, sold_at, day, hour,
+              voided, synced, updated_at, order_id, order_no)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?)`,
           [
             s.id,
             s.variantId,
@@ -172,6 +183,8 @@ export async function applyDayDocs(db: Db, docs: unknown[]): Promise<number> {
             doc.day,
             hour,
             s.soldAt,
+            orderId,
+            orderNo,
           ]
         );
       }

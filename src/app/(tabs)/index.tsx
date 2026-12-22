@@ -3,11 +3,13 @@ import { useFocusEffect } from 'expo-router';
 import * as Haptics from 'expo-haptics';
 import { useSQLiteContext } from 'expo-sqlite';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AppState, Pressable, ScrollView, StyleSheet, Text, View, type ScrollViewInstance } from 'react-native';
+import { Alert, AppState, Pressable, ScrollView, StyleSheet, Text, View, type ScrollViewInstance } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { Toast, useToast } from '../../components/Toast';
 import { groupMenu, loadMenu } from '../../db/menu';
-import { dayCounts, dayTotals, recordSale, voidLastSale } from '../../db/sales';
+import { addToCart, cartSummary, clearCart, dayOrderCount, nextOrderNumber, placeOrder, removeFromCart } from '../../db/orders';
+import { dayTotals } from '../../db/sales';
 import type { MenuItem, MenuSection, Variant } from '../../db/types';
 import { dayKey, formatDay } from '../../lib/date';
 import { inr } from '../../lib/format';
@@ -20,18 +22,24 @@ export default function TallyScreen() {
   const insets = useSafeAreaInsets();
 
   const [sections, setSections] = useState<MenuSection[]>([]);
+  // The order being built: quantity per button, and its running total.
   const [counts, setCounts] = useState<Counts>({});
-  const [totals, setTotals] = useState({ qty: 0, revenue: 0 });
+  const [cart, setCart] = useState({ qty: 0, total: 0 });
+  // Today so far (placed orders only).
+  const [totals, setTotals] = useState({ qty: 0, revenue: 0, orders: 0 });
+  const [orderNo, setOrderNo] = useState(1);
+  const [placing, setPlacing] = useState(false);
   const [day, setDay] = useState(dayKey());
   const [loaded, setLoaded] = useState(false);
-  const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(null);
+  const { toast, show: flash } = useToast();
 
   const scrollRef = useRef<ScrollViewInstance>(null);
   const sectionY = useRef<Record<string, number>>({});
-  const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Database writes run one after another in tap order, so a fast "tap, tap, hold"
   // can never be applied out of sequence.
   const queue = useRef<Promise<unknown>>(Promise.resolve());
+  // Counts taps, so a database read that started before a tap can tell it is out of date.
+  const tapSeq = useRef(0);
 
   const enqueue = useCallback(<T,>(op: () => Promise<T>): Promise<T> => {
     const next = queue.current.then(op, op);
@@ -39,33 +47,37 @@ export default function TallyScreen() {
     return next;
   }, []);
 
-  const flash = useCallback((text: string, error = false) => {
-    if (noticeTimer.current) clearTimeout(noticeTimer.current);
-    setNotice({ text, error });
-    noticeTimer.current = setTimeout(() => setNotice(null), error ? 4000 : 2000);
-  }, []);
-
-  useEffect(
-    () => () => {
-      if (noticeTimer.current) clearTimeout(noticeTimer.current);
-    },
-    []
-  );
-
-  /** Re-read menu and today's counts from SQLite (the source of truth). */
-  const reload = useCallback(async () => {
+  /** Read the menu, the open order and today's totals from SQLite (the source of truth). */
+  const read = useCallback(async () => {
     const today = dayKey();
-    const [items, c, t] = await Promise.all([loadMenu(db), dayCounts(db, today), dayTotals(db, today)]);
-    setSections(groupMenu(items));
-    setCounts(c);
-    setTotals(t);
-    setDay(today);
-    setLoaded(true);
+    const [items, open, t, orders, next] = await Promise.all([
+      loadMenu(db),
+      cartSummary(db),
+      dayTotals(db, today),
+      dayOrderCount(db, today),
+      nextOrderNumber(db, today),
+    ]);
+    return { today, items, open, totals: { ...t, orders }, next };
   }, [db]);
 
   const safeReload = useCallback(() => {
-    enqueue(reload).catch(() => flash('Could not load sales. Close and reopen the app.', true));
-  }, [enqueue, reload, flash]);
+    const run = (): Promise<void> => {
+      const seen = tapSeq.current;
+      return enqueue(read).then((data) => {
+        // A tap made while this read was waiting or running is written after it, so this
+        // result is missing that item. Showing it would hide the tap; read again instead.
+        if (tapSeq.current !== seen) return run();
+        setSections(groupMenu(data.items));
+        setCounts(data.open.counts);
+        setCart({ qty: data.open.qty, total: data.open.total });
+        setTotals(data.totals);
+        setOrderNo(data.next);
+        setDay(data.today);
+        setLoaded(true);
+      });
+    };
+    run().catch(() => flash('Could not load sales. Close and reopen the app.', true));
+  }, [enqueue, read, flash]);
 
   // Refresh when the tab is opened (menu may have been edited) ...
   useFocusEffect(safeReload);
@@ -77,41 +89,71 @@ export default function TallyScreen() {
     return () => sub.remove();
   }, [safeReload]);
 
+  /** A tap adds one item to the open order. Nothing is sold until "Place order". */
   const onTap = useCallback(
     (item: MenuItem, variant: Variant) => {
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
-      const sameDay = dayKey() === day;
-      if (sameDay) {
-        // Update the screen immediately; the write follows in the queue.
-        setCounts((c) => ({ ...c, [variant.id]: (c[variant.id] ?? 0) + 1 }));
-        setTotals((t) => ({ qty: t.qty + 1, revenue: t.revenue + variant.price }));
-      }
-      enqueue(() => recordSale(db, item, variant))
-        .then(() => {
-          if (!sameDay) safeReload(); // midnight passed while the app was open
-        })
-        .catch(() => {
-          flash(`Could not save ${item.name}. Tap again.`, true);
-          safeReload(); // drop the optimistic count
-        });
+      // Update the screen immediately; the write follows in the queue.
+      tapSeq.current += 1;
+      setCounts((c) => ({ ...c, [variant.id]: (c[variant.id] ?? 0) + 1 }));
+      setCart((c) => ({ qty: c.qty + 1, total: c.total + variant.price }));
+      enqueue(() => addToCart(db, item, variant)).catch(() => {
+        flash(`Could not add ${item.name}. Tap again.`, true);
+        safeReload(); // drop the optimistic count
+      });
     },
-    [db, day, enqueue, flash, safeReload]
+    [db, enqueue, flash, safeReload]
   );
 
+  /** Take one item back out of the open order: the last tap, or the last tap on one button. */
   const remove = useCallback(
     (variantId?: string) => {
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => undefined);
-      enqueue(() => voidLastSale(db, dayKey(), variantId))
+      enqueue(() => removeFromCart(db, variantId))
         .then((removed) => {
           if (removed) {
             flash(`Removed 1 × ${removed.itemName}${removed.variantLabel ? ` (${removed.variantLabel})` : ''}`);
           }
           safeReload();
         })
-        .catch(() => flash('Could not remove the sale. Try again.', true));
+        .catch(() => flash('Could not remove the item. Try again.', true));
     },
     [db, enqueue, flash, safeReload]
   );
+
+  /** Turn the open order into sales and start a new, empty order. */
+  const onPlace = useCallback(() => {
+    setPlacing(true);
+    // Queued behind any taps still being written, so the order always contains them.
+    enqueue(() => placeOrder(db))
+      .then((order) => {
+        if (order) {
+          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
+          flash(`Order #${order.number} placed · ${order.qty} ${order.qty === 1 ? 'item' : 'items'} · ${inr(order.total)}`);
+        }
+      })
+      .catch(() => flash('Could not place the order. Nothing was lost; press Place order again.', true))
+      .finally(() => {
+        setPlacing(false);
+        safeReload();
+      });
+  }, [db, enqueue, flash, safeReload]);
+
+  const onClear = useCallback(() => {
+    Alert.alert('Clear this order?', 'Removes every item from the order you are building. Orders already placed are not changed.', [
+      { text: 'Keep', style: 'cancel' },
+      {
+        text: 'Clear',
+        style: 'destructive',
+        onPress: () => {
+          enqueue(() => clearCart(db))
+            .then(() => flash('Order cleared'))
+            .catch(() => flash('Could not clear the order. Try again.', true))
+            .finally(safeReload);
+        },
+      },
+    ]);
+  }, [db, enqueue, flash, safeReload]);
 
   const jumpTo = (section: string) => {
     scrollRef.current?.scrollTo({ y: Math.max(0, (sectionY.current[section] ?? 0) - 4), animated: true });
@@ -119,51 +161,50 @@ export default function TallyScreen() {
 
   return (
     <View style={[styles.screen, { paddingTop: insets.top }]}>
-      <View style={styles.header}>
-        <View style={styles.headerText}>
-          <Text style={styles.headerDay}>Today · {formatDay(day)}</Text>
-          <View style={styles.totalRow}>
-            <Text style={styles.total}>{inr(totals.revenue)}</Text>
-            <Text style={styles.totalQty}>
-              {totals.qty} {totals.qty === 1 ? 'item' : 'items'} sold
-            </Text>
-          </View>
-        </View>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Undo last tap"
-          onPress={() => remove()}
-          disabled={totals.qty === 0}
-          style={({ pressed }) => [styles.undo, totals.qty === 0 && styles.undoDisabled, pressed && styles.pressed]}
-        >
-          <Ionicons name="arrow-undo" size={18} color={colors.text} />
-          <Text style={styles.undoText}>Undo</Text>
-        </Pressable>
-      </View>
-
-      {sections.length > 1 ? (
-        <View style={styles.chips}>
-          {sections.map((s) => (
-            <Pressable
-              key={s.name}
-              accessibilityRole="button"
-              accessibilityLabel={`Jump to ${s.name}`}
-              onPress={() => jumpTo(s.name)}
-              style={({ pressed }) => [styles.chip, pressed && styles.pressed]}
-            >
-              <Text style={styles.chipText} numberOfLines={1}>
-                {s.name}
+      {/* Messages float over the section chips: nothing moves, and no menu button is covered. */}
+      <View>
+        <View style={styles.header}>
+          <View style={styles.headerText}>
+            <Text style={styles.headerDay}>Today · {formatDay(day)}</Text>
+            <View style={styles.totalRow}>
+              <Text style={styles.total}>{inr(totals.revenue)}</Text>
+              <Text style={styles.totalQty}>
+                {totals.orders} {totals.orders === 1 ? 'order' : 'orders'} · {totals.qty} {totals.qty === 1 ? 'item' : 'items'}
               </Text>
-            </Pressable>
-          ))}
+            </View>
+          </View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Undo last tap in this order"
+            accessibilityState={{ disabled: cart.qty === 0 }}
+            onPress={() => remove()}
+            disabled={cart.qty === 0}
+            style={({ pressed }) => [styles.undo, cart.qty === 0 && styles.undoDisabled, pressed && styles.pressed]}
+          >
+            <Ionicons name="arrow-undo" size={18} color={colors.text} />
+            <Text style={styles.undoText}>Undo</Text>
+          </Pressable>
         </View>
-      ) : null}
 
-      {notice ? (
-        <View style={[styles.notice, notice.error && styles.noticeError]} accessibilityLiveRegion="polite">
-          <Text style={[styles.noticeText, notice.error && { color: colors.text }]}>{notice.text}</Text>
-        </View>
-      ) : null}
+        {sections.length > 1 ? (
+          <View style={styles.chips}>
+            {sections.map((s) => (
+              <Pressable
+                key={s.name}
+                accessibilityRole="button"
+                accessibilityLabel={`Jump to ${s.name}`}
+                onPress={() => jumpTo(s.name)}
+                style={({ pressed }) => [styles.chip, pressed && styles.pressed]}
+              >
+                <Text style={styles.chipText} numberOfLines={1}>
+                  {s.name}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+        ) : null}
+        <Toast message={toast} bottom={6} />
+      </View>
 
       <ScrollView ref={scrollRef} contentContainerStyle={styles.content}>
         {loaded && sections.length === 0 ? (
@@ -208,8 +249,41 @@ export default function TallyScreen() {
           </View>
         ))}
 
-        {sections.length > 0 ? <Text style={styles.hint}>Tap = 1 sold · Press and hold = remove 1</Text> : null}
+        {sections.length > 0 ? (
+          <Text style={styles.hint}>Tap = add 1 to the order · Press and hold = remove 1</Text>
+        ) : null}
       </ScrollView>
+
+      {/* The order being built. Always visible so the layout does not jump when the first item is added. */}
+      <View style={styles.orderBar}>
+        <View style={styles.orderText}>
+          <Text style={styles.orderTitle}>Order #{orderNo}</Text>
+          <Text style={styles.orderDetail} numberOfLines={1}>
+            {cart.qty === 0 ? 'Tap items to add' : `${cart.qty} ${cart.qty === 1 ? 'item' : 'items'} · ${inr(cart.total)}`}
+          </Text>
+        </View>
+        {cart.qty > 0 ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Clear this order"
+            onPress={onClear}
+            disabled={placing}
+            style={({ pressed }) => [styles.clear, pressed && styles.pressed]}
+          >
+            <Text style={styles.clearText}>Clear</Text>
+          </Pressable>
+        ) : null}
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`Place order number ${orderNo}`}
+          accessibilityState={{ disabled: cart.qty === 0 || placing, busy: placing }}
+          onPress={onPlace}
+          disabled={cart.qty === 0 || placing}
+          style={({ pressed }) => [styles.place, (cart.qty === 0 || placing) && styles.placeDisabled, pressed && styles.pressed]}
+        >
+          <Text style={styles.placeText}>Place order</Text>
+        </Pressable>
+      </View>
     </View>
   );
 }
@@ -228,7 +302,7 @@ interface TileProps {
 }
 
 function a11yLabel(item: MenuItem, v: Variant, n: number): string {
-  return `${item.name}${v.label ? ` ${v.label}` : ''}, ${v.price} rupees, ${n} sold today`;
+  return `${item.name}${v.label ? ` ${v.label}` : ''}, ${v.price} rupees, ${n} in this order`;
 }
 
 /** Single-price items: the whole tile is the button. Half/Full items: one button per size. */
@@ -240,7 +314,7 @@ function ItemTile({ item, counts, onTap, onRemove }: TileProps) {
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={a11yLabel(item, v, n)}
-        accessibilityHint="Tap to add one sale. Press and hold to remove one."
+        accessibilityHint="Tap to add one to the order. Press and hold to remove one."
         onPress={() => onTap(item, v)}
         onLongPress={() => onRemove(v.id)}
         delayLongPress={350}
@@ -270,7 +344,7 @@ function ItemTile({ item, counts, onTap, onRemove }: TileProps) {
               key={v.id}
               accessibilityRole="button"
               accessibilityLabel={a11yLabel(item, v, n)}
-              accessibilityHint="Tap to add one sale. Press and hold to remove one."
+              accessibilityHint="Tap to add one to the order. Press and hold to remove one."
               onPress={() => onTap(item, v)}
               onLongPress={() => onRemove(v.id)}
               delayLongPress={350}
@@ -296,7 +370,7 @@ function FeaturedTile({ item, counts, onTap, onRemove }: TileProps) {
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={a11yLabel(item, v, n)}
-      accessibilityHint="Tap to add one sale. Press and hold to remove one."
+      accessibilityHint="Tap to add one to the order. Press and hold to remove one."
       onPress={() => onTap(item, v)}
       onLongPress={() => onRemove(v.id)}
       delayLongPress={350}
@@ -361,10 +435,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
   },
   chipText: { color: colors.accent, fontSize: 12, fontWeight: '800' },
-
-  notice: { marginHorizontal: 10, marginBottom: 6, padding: 10, borderRadius: radius.sm, backgroundColor: colors.accent },
-  noticeError: { backgroundColor: '#8A2B2B' },
-  noticeText: { color: colors.onAccent, fontWeight: '700', fontSize: 13 },
 
   content: { paddingHorizontal: 10, paddingBottom: 28 },
   empty: { color: colors.textDim, textAlign: 'center', marginTop: 40, fontSize: 15 },
@@ -457,4 +527,29 @@ const styles = StyleSheet.create({
   countTextLarge: { fontSize: 17 },
 
   hint: { color: colors.textDim, textAlign: 'center', fontSize: 12, marginTop: 18 },
+
+  orderBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+    backgroundColor: colors.surface,
+  },
+  orderText: { flex: 1 },
+  orderTitle: { color: colors.accent, fontSize: 12, fontWeight: '800', letterSpacing: 0.5 },
+  orderDetail: { color: colors.text, fontSize: 16, fontWeight: '800' },
+  clear: { minHeight: 48, justifyContent: 'center', paddingHorizontal: 12 },
+  clearText: { color: colors.textDim, fontSize: 14, fontWeight: '700' },
+  place: {
+    minHeight: 52,
+    justifyContent: 'center',
+    paddingHorizontal: 20,
+    borderRadius: radius.md,
+    backgroundColor: colors.accent,
+  },
+  placeDisabled: { opacity: 0.35 },
+  placeText: { color: colors.onAccent, fontSize: 16, fontWeight: '900' },
 });

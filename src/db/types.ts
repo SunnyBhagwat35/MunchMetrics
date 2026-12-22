@@ -55,4 +55,39 @@ export interface Sale {
   soldAt: number;
   day: string;
   hour: number;
+  /** Order this sale belongs to. Null for sales made before orders existed. */
+  orderId: string | null;
+  /** Order number within its day. */
+  orderNo: number | null;
+}
+
+/** One tap waiting in the order being built. */
+export interface CartLine {
+  id: string;
+  variantId: string;
+  itemId: string;
+  itemName: string;
+  variantLabel: string;
+  section: string;
+  price: number;
+  addedAt: number;
+}
+
+export interface OrderLine {
+  itemName: string;
+  variantLabel: string;
+  qty: number;
+  /** Total for this line (qty x price at the time of sale). */
+  amount: number;
+}
+
+/** A placed order, rebuilt from its sales rows. */
+export interface Order {
+  id: string;
+  number: number;
+  day: string;
+  placedAt: number;
+  qty: number;
+  total: number;
+  lines: OrderLine[];
 }

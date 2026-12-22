@@ -2,8 +2,8 @@ import { MENU_SEED } from './menuSeed';
 import type { Db } from './types';
 
 // Schema version lives in PRAGMA user_version. To change the schema later, add
-// an `if (version < 2) { ... }` block below; never edit SCHEMA_V1 after release,
-// because existing phones have already run it.
+// a SCHEMA_V3 and an `if (version < 3 ...) { ... }` block in migrate(); never edit
+// a released SCHEMA_Vn, because existing phones have already run it.
 const SCHEMA_V1 = `
 CREATE TABLE IF NOT EXISTS items (
   id TEXT PRIMARY KEY NOT NULL,
@@ -47,6 +47,29 @@ CREATE TABLE IF NOT EXISTS kv (
 );
 `;
 
+// Version 2: orders. Items tapped on the Tally screen wait in `cart` until
+// "Place order" turns them into sales rows that share an order_id. Sales made
+// before this version keep order_id NULL: they count as sales, not as orders.
+const SCHEMA_V2 = `
+ALTER TABLE sales ADD COLUMN order_id TEXT;
+-- Order number within its day (1, 2, 3 ...), shown as "Order #3".
+ALTER TABLE sales ADD COLUMN order_no INTEGER;
+CREATE INDEX IF NOT EXISTS idx_sales_order ON sales(order_id);
+-- The order being built right now: one row per tap. Never synced.
+CREATE TABLE IF NOT EXISTS cart (
+  id TEXT PRIMARY KEY NOT NULL,
+  variant_id TEXT NOT NULL,
+  item_id TEXT NOT NULL,
+  item_name TEXT NOT NULL,
+  variant_label TEXT NOT NULL DEFAULT '',
+  section TEXT NOT NULL,
+  price INTEGER NOT NULL,
+  added_at INTEGER NOT NULL
+);
+`;
+
+export const SCHEMA_VERSION = 2;
+
 function slug(text: string): string {
   return text
     .toLowerCase()
@@ -81,17 +104,27 @@ async function seedMenu(db: Db): Promise<void> {
   }
 }
 
-/** Runs once per app start (SQLiteProvider onInit). Safe to call repeatedly. */
-export async function migrate(db: Db): Promise<void> {
+/**
+ * Runs once per app start (SQLiteProvider onInit). Safe to call repeatedly.
+ * `target` exists so tests can stop at an older version and then upgrade.
+ */
+export async function migrate(db: Db, target: number = SCHEMA_VERSION): Promise<void> {
   await db.execAsync('PRAGMA journal_mode = WAL;');
   const row = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version', []);
   const version = row?.user_version ?? 0;
 
-  if (version < 1) {
+  if (version < 1 && target >= 1) {
     await db.withTransactionAsync(async () => {
       await db.execAsync(SCHEMA_V1);
       await seedMenu(db);
       await db.execAsync('PRAGMA user_version = 1');
+    });
+  }
+
+  if (version < 2 && target >= 2) {
+    await db.withTransactionAsync(async () => {
+      await db.execAsync(SCHEMA_V2);
+      await db.execAsync('PRAGMA user_version = 2');
     });
   }
 }
