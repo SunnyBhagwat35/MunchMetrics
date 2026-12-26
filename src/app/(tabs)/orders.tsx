@@ -1,12 +1,12 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { useFocusEffect } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { useSQLiteContext } from 'expo-sqlite';
 import { useCallback, useState } from 'react';
 import { ActivityIndicator, Alert, FlatList, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Toast, useToast } from '../../components/Toast';
-import { dayOrders, voidOrder } from '../../db/orders';
+import { dayOrders, startEdit, voidOrder } from '../../db/orders';
 import { dayTotals } from '../../db/sales';
 import type { Order } from '../../db/types';
 import { addDays, dayKey, formatDay, formatTime } from '../../lib/date';
@@ -23,6 +23,7 @@ interface DayData {
 export default function OrdersScreen() {
   const db = useSQLiteContext();
   const insets = useSafeAreaInsets();
+  const router = useRouter();
 
   const [day, setDay] = useState(dayKey());
   const [data, setData] = useState<DayData | null>(null);
@@ -57,6 +58,16 @@ export default function OrdersScreen() {
       };
     }, [load, day])
   );
+
+  /** Open the order on the Tally screen, where items can be added or taken out and then saved. */
+  const edit = (order: Order) => {
+    startEdit(db, order.id)
+      .then((editing) => {
+        if (editing) router.navigate('/');
+        else flash('That order is no longer there.', true);
+      })
+      .catch(() => flash('Could not open the order. Try again.', true));
+  };
 
   const remove = (order: Order) =>
     Alert.alert(
@@ -141,7 +152,7 @@ export default function OrdersScreen() {
               </Text>
             ) : undefined
           }
-          renderItem={({ item }) => <OrderCard order={item} onRemove={remove} />}
+          renderItem={({ item }) => <OrderCard order={item} onEdit={edit} onRemove={remove} />}
         />
       ) : null}
 
@@ -150,7 +161,15 @@ export default function OrdersScreen() {
   );
 }
 
-function OrderCard({ order, onRemove }: { order: Order; onRemove: (order: Order) => void }) {
+function OrderCard({
+  order,
+  onEdit,
+  onRemove,
+}: {
+  order: Order;
+  onEdit: (order: Order) => void;
+  onRemove: (order: Order) => void;
+}) {
   return (
     <View style={styles.card}>
       <View style={styles.cardTop}>
@@ -168,14 +187,25 @@ function OrderCard({ order, onRemove }: { order: Order; onRemove: (order: Order)
           <Text style={styles.lineAmount}>{inr(line.amount)}</Text>
         </View>
       ))}
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`Remove order number ${order.number}`}
-        onPress={() => onRemove(order)}
-        style={({ pressed }) => [styles.remove, pressed && styles.pressed]}
-      >
-        <Text style={styles.removeText}>Remove order</Text>
-      </Pressable>
+      <View style={styles.actions}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`Edit order number ${order.number}`}
+          accessibilityHint="Opens the order on the Tally screen to add or remove items."
+          onPress={() => onEdit(order)}
+          style={({ pressed }) => [styles.action, pressed && styles.pressed]}
+        >
+          <Text style={styles.editText}>Edit order</Text>
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`Remove order number ${order.number}`}
+          onPress={() => onRemove(order)}
+          style={({ pressed }) => [styles.action, pressed && styles.pressed]}
+        >
+          <Text style={styles.removeText}>Remove order</Text>
+        </Pressable>
+      </View>
     </View>
   );
 }
@@ -215,7 +245,9 @@ const styles = StyleSheet.create({
   lineQty: { width: 30, color: colors.text, fontSize: 14, fontWeight: '800' },
   lineName: { flex: 1, color: colors.text, fontSize: 14 },
   lineAmount: { color: colors.textDim, fontSize: 13 },
-  // Tall enough to press comfortably, quiet enough not to be pressed by accident.
-  remove: { alignSelf: 'flex-start', minHeight: 44, justifyContent: 'center', paddingRight: 12 },
+  // Tall enough to press comfortably, far enough apart not to hit the wrong one.
+  actions: { flexDirection: 'row', justifyContent: 'space-between' },
+  action: { minHeight: 44, justifyContent: 'center', paddingRight: 12 },
+  editText: { color: colors.accent, fontSize: 13, fontWeight: '800' },
   removeText: { color: colors.danger, fontSize: 13, fontWeight: '700' },
 });

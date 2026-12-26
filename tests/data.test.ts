@@ -6,13 +6,17 @@ import { getKv, KV } from '../src/db/kv';
 import { groupMenu, loadMenu, saveItem, setItemActive, validateDraft } from '../src/db/menu';
 import {
   addToCart,
+  cancelEdit,
   cartSummary,
   clearCart,
   dayOrderCount,
   dayOrders,
+  getEditing,
   nextOrderNumber,
   placeOrder,
   removeFromCart,
+  saveEdit,
+  startEdit,
   voidOrder,
   type PlacedOrder,
 } from '../src/db/orders';
@@ -220,6 +224,169 @@ test('orders: a removed order leaves the totals and its number is not reused', a
   assert.equal(next.number, 3);
 });
 
+test('edit order: add and remove items, keeping its number and time', async () => {
+  const { db, menu } = await freshDb();
+  const day = '2026-12-19';
+  const veg = find(menu, 'Veg Steam Momos');
+  const half = variant(veg, 'Half');
+  const full = variant(veg, 'Full');
+  const aloo = find(menu, 'Aloo Tikki Burger');
+  const burger = aloo.variants[0];
+  const placedAt = at(day, 18, 7).getTime();
+
+  await addToCart(db, veg, half, at(day, 18, 5));
+  await addToCart(db, veg, half, at(day, 18, 5));
+  await addToCart(db, aloo, burger, at(day, 18, 6));
+  const order = await placeOrder(db, new Date(placedAt));
+  assert.ok(order);
+  await sell(db, aloo, burger, at(day, 19)); // a later order, must stay untouched
+
+  // Pretend the day has been backed up, to see exactly what the edit makes dirty.
+  const cutoff = Date.now() + 1000;
+  await markDaysSynced(db, [day], cutoff);
+  assert.equal(await countUnsynced(db), 0);
+  const idsBefore = (await db.getAllAsync<{ id: string }>('SELECT id FROM sales WHERE order_id = ? ORDER BY rowid', [order.id])).map((r) => r.id);
+
+  // Open the order: the Tally screen shows its items, and nothing has changed yet.
+  assert.equal(await getEditing(db), null);
+  const editing = await startEdit(db, order.id);
+  assert.deepEqual(editing, { id: order.id, number: 1, day, placedAt });
+  assert.deepEqual(await getEditing(db), editing);
+  assert.deepEqual(await cartSummary(db, order.id), { counts: { [half.id]: 2, [burger.id]: 1 }, qty: 3, total: 129 });
+  assert.deepEqual(await cartSummary(db), { counts: {}, qty: 0, total: 0 }); // the new order is separate
+  assert.deepEqual(await dayTotals(db, day), { qty: 4, revenue: 168 });
+
+  // The customer adds a Full plate and drops one Half.
+  const editedAt = cutoff + 60_000;
+  await addToCart(db, veg, full, new Date(editedAt), order.id);
+  assert.deepEqual(await removeFromCart(db, half.id, order.id), { itemName: 'Veg Steam Momos', variantLabel: 'Half', price: 45 });
+  assert.deepEqual(await dayTotals(db, day), { qty: 4, revenue: 168 }); // still nothing changed until saved
+
+  assert.deepEqual(await saveEdit(db, editedAt), { number: 1, qty: 3, total: 45 + 39 + 90, added: 1, removed: 1 });
+  assert.equal(await getEditing(db), null);
+  assert.deepEqual(await cartSummary(db, order.id), { counts: {}, qty: 0, total: 0 });
+
+  // Same order: same number, same time, same place in the list. Only its items differ.
+  const [later, edited] = await dayOrders(db, day);
+  assert.equal(later.number, 2);
+  assert.deepEqual([edited.id, edited.number, edited.placedAt, edited.qty, edited.total], [order.id, 1, placedAt, 3, 174]);
+  assert.deepEqual(edited.lines, [
+    { itemName: 'Veg Steam Momos', variantLabel: 'Half', qty: 1, amount: 45 },
+    { itemName: 'Aloo Tikki Burger', variantLabel: '', qty: 1, amount: 39 },
+    { itemName: 'Veg Steam Momos', variantLabel: 'Full', qty: 1, amount: 90 },
+  ]);
+  assert.deepEqual(await dayTotals(db, day), { qty: 4, revenue: 174 + 39 });
+  assert.equal(await dayOrderCount(db, day), 2);
+  assert.equal(await nextOrderNumber(db, day), 3);
+
+  // Items that were not touched are the very same sales rows as before.
+  const idsAfter = (await db.getAllAsync<{ id: string }>('SELECT id FROM sales WHERE order_id = ? AND voided = 0 ORDER BY rowid', [order.id])).map((r) => r.id);
+  assert.deepEqual(idsAfter.slice(0, 2), [idsBefore[0], idsBefore[2]]);
+
+  // Busy-hours and backup see the change: the added item counts in the hour the order was placed,
+  // and the day is uploaded again with the edited order.
+  const ins = await getInsights(db, day, day);
+  assert.deepEqual(ins.byHour[18], { hour: 18, qty: 3, revenue: 174 });
+  assert.equal(await countUnsynced(db), 2); // one removed row, one added row
+  const [doc] = await buildDirtyDayDocs(db, editedAt + 1000);
+  assert.deepEqual([doc.count, doc.revenue], [4, 213]);
+  assert.deepEqual(
+    doc.sales.filter((x) => x.orderId === order.id).map((x) => [x.name, x.label, x.orderNo]),
+    [
+      ['Veg Steam Momos', 'Half', 1],
+      ['Aloo Tikki Burger', '', 1],
+      ['Veg Steam Momos', 'Full', 1],
+    ]
+  );
+});
+
+test('edit order: an item added while a backup is running is not marked as sent', async () => {
+  const { db, menu } = await freshDb();
+  const day = '2026-12-10';
+  const aloo = find(menu, 'Aloo Tikki Burger');
+  const order = await sell(db, aloo, aloo.variants[0], at(day, 18));
+
+  // Backup starts: it reads the day as it is now.
+  const cutoff = Date.now();
+  const docs = await buildDirtyDayDocs(db, cutoff);
+  assert.equal(docs[0].count, 1);
+
+  // While it uploads, the order is edited. The new item belongs to an old order, but it was written just now.
+  await startEdit(db, order.id);
+  await addToCart(db, aloo, aloo.variants[0], new Date(), order.id);
+  await saveEdit(db, cutoff + 5000);
+
+  await markDaysSynced(db, [day], cutoff);
+  assert.equal(await countUnsynced(db), 1);
+  assert.equal((await buildDirtyDayDocs(db, cutoff + 10_000))[0].count, 2);
+});
+
+test('edit order: cancel changes nothing, and the new order being built is kept aside', async () => {
+  const { db, menu } = await freshDb();
+  const day = '2026-12-19';
+  const veg = find(menu, 'Veg Steam Momos');
+  const half = variant(veg, 'Half');
+  const aloo = find(menu, 'Aloo Tikki Burger');
+  const burger = aloo.variants[0];
+
+  const first = await sell(db, veg, half, at(day, 18));
+  const second = await sell(db, aloo, burger, at(day, 18, 30));
+
+  // A new order is half built when a customer comes back to change order #1.
+  await addToCart(db, aloo, burger, at(day, 19));
+  await addToCart(db, aloo, burger, at(day, 19));
+
+  await startEdit(db, first.id);
+  await addToCart(db, veg, half, at(day, 19, 1), first.id);
+  await addToCart(db, veg, half, at(day, 19, 1), first.id);
+  // Undo takes back what was tapped during the edit before it touches the original items.
+  await removeFromCart(db, undefined, first.id);
+  assert.deepEqual(await cartSummary(db, first.id), { counts: { [half.id]: 2 }, qty: 2, total: 90 });
+  // The new order still has its two burgers, and Clear only empties the new order.
+  assert.deepEqual(await cartSummary(db), { counts: { [burger.id]: 2 }, qty: 2, total: 78 });
+
+  // Placing the new order while the edit is open places only the new order.
+  const third = await placeOrder(db, at(day, 19, 2));
+  assert.deepEqual([third?.number, third?.qty, third?.total], [3, 2, 78]);
+  assert.deepEqual(await cartSummary(db, first.id), { counts: { [half.id]: 2 }, qty: 2, total: 90 });
+
+  // Cancel: order #1 is exactly as it was.
+  assert.equal((await cancelEdit(db))?.number, 1);
+  assert.equal(await getEditing(db), null);
+  assert.equal(await cancelEdit(db), null);
+  assert.equal(await saveEdit(db), null); // nothing open, nothing saved
+  assert.deepEqual(
+    (await dayOrders(db, day)).map((o) => [o.number, o.qty, o.total]),
+    [
+      [3, 2, 78],
+      [2, 1, 39],
+      [1, 1, 45],
+    ]
+  );
+
+  // Opening the same order twice keeps the changes so far; opening another drops them.
+  await startEdit(db, first.id);
+  await addToCart(db, veg, half, at(day, 20), first.id);
+  await startEdit(db, first.id);
+  assert.equal((await cartSummary(db, first.id)).qty, 2);
+  assert.equal((await startEdit(db, second.id))?.number, 2);
+  assert.deepEqual(await cartSummary(db, first.id), { counts: {}, qty: 0, total: 0 });
+  assert.deepEqual(await cartSummary(db, second.id), { counts: { [burger.id]: 1 }, qty: 1, total: 39 });
+
+  // Taking every item out cannot be saved: the order stays, and the edit stays open.
+  await removeFromCart(db, undefined, second.id);
+  assert.equal(await saveEdit(db), null);
+  assert.equal((await getEditing(db))?.id, second.id);
+  assert.equal(await dayOrderCount(db, day), 3);
+
+  // Removing the order that is open for editing ends the edit.
+  await voidOrder(db, second.id);
+  assert.equal(await getEditing(db), null);
+  assert.equal(await startEdit(db, second.id), null);
+  assert.equal(await startEdit(db, 'no-such-order'), null);
+  assert.equal(await clearCart(db), 0);
+});
+
 test('upgrade: a phone on the first version keeps its sales and gains orders', async () => {
   const db = openTestDb();
   await migrate(db, 1);
@@ -244,6 +411,18 @@ test('upgrade: a phone on the first version keeps its sales and gains orders', a
   assert.deepEqual([ins.qty, ins.revenue, ins.orders, ins.orderRevenue, ins.orderQty], [2, 78, 1, 39, 1]);
   assert.equal((await dayOrders(db, '2026-12-19')).length, 1);
   assert.equal(await countUnsynced(db), 1); // only the new sale needs uploading
+
+  // A phone on the orders version (2) with a half-built order keeps it when order editing arrives (3).
+  const v2 = openTestDb();
+  await migrate(v2, 2);
+  await v2.runAsync(
+    `INSERT INTO cart (id, variant_id, item_id, item_name, variant_label, section, price, added_at)
+     VALUES ('c1', 'aloo-tikki-burger:one', 'aloo-tikki-burger', 'Aloo Tikki Burger', '', 'Burgers', 39, 1)`,
+    []
+  );
+  await migrate(v2);
+  assert.deepEqual(await cartSummary(v2), { counts: { 'aloo-tikki-burger:one': 1 }, qty: 1, total: 39 });
+  assert.equal((await placeOrder(v2, at('2026-12-19', 12)))?.total, 39);
 
   // Rolling back: the first version's own insert still works on the upgraded database.
   await db.runAsync(

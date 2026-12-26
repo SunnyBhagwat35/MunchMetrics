@@ -7,6 +7,8 @@ export const KV = {
   lastAutoSyncAttemptAt: 'last_auto_sync_attempt_at',
   /** Firebase user id the local "synced" flags refer to. */
   syncedUid: 'synced_uid',
+  /** Id of the placed order open for editing on the Tally screen ('' or missing = none). */
+  editingOrderId: 'editing_order_id',
 } as const;
 
 export async function getKv(db: Db, key: string): Promise<string | null> {

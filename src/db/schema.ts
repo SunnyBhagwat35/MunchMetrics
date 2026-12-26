@@ -2,7 +2,7 @@ import { MENU_SEED } from './menuSeed';
 import type { Db } from './types';
 
 // Schema version lives in PRAGMA user_version. To change the schema later, add
-// a SCHEMA_V3 and an `if (version < 3 ...) { ... }` block in migrate(); never edit
+// a SCHEMA_V4 and an `if (version < 4 ...) { ... }` block in migrate(); never edit
 // a released SCHEMA_Vn, because existing phones have already run it.
 const SCHEMA_V1 = `
 CREATE TABLE IF NOT EXISTS items (
@@ -68,7 +68,16 @@ CREATE TABLE IF NOT EXISTS cart (
 );
 `;
 
-export const SCHEMA_VERSION = 2;
+// Version 3: editing a placed order. While an order is being edited, a copy of its
+// items sits in `cart` marked with that order's id, next to (not mixed with) the
+// new order being built, whose rows keep edit_order_id NULL.
+const SCHEMA_V3 = `
+ALTER TABLE cart ADD COLUMN edit_order_id TEXT;
+-- The sale a copied row came from. NULL for items added during the edit.
+ALTER TABLE cart ADD COLUMN sale_id TEXT;
+`;
+
+export const SCHEMA_VERSION = 3;
 
 function slug(text: string): string {
   return text
@@ -125,6 +134,13 @@ export async function migrate(db: Db, target: number = SCHEMA_VERSION): Promise<
     await db.withTransactionAsync(async () => {
       await db.execAsync(SCHEMA_V2);
       await db.execAsync('PRAGMA user_version = 2');
+    });
+  }
+
+  if (version < 3 && target >= 3) {
+    await db.withTransactionAsync(async () => {
+      await db.execAsync(SCHEMA_V3);
+      await db.execAsync('PRAGMA user_version = 3');
     });
   }
 }

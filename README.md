@@ -30,15 +30,28 @@ npm test            # data-layer tests against real SQLite (Node 22.13+)
 ## Using the app
 
 - **Tally tab** – tap an item to add one to the order you are building; the bar at the bottom shows its number, item count and total. Momos have separate Half and Full buttons. Press and hold a button to take one back out, **Undo** removes the last tap, **Clear** empties the order. **Place order** records the sale and starts the next order.
-- **Orders tab** – every order placed on a day, newest first, with its time, items and total. **Remove order** takes a wrong or cancelled order out of the sales.
+- **Orders tab** – every order placed on a day, newest first, with its time, items and total. **Edit order** opens it on the Tally tab to add or take out items (see below). **Remove order** takes a wrong or cancelled order out of the sales.
 - **Insights tab** – Day / Week / Month. Total sales, items sold, orders, average per order, split by section, busy hours, sales by day, best and slowest sellers, every item with its Half/Full split, and items not sold.
 - **More tab** – cloud backup, and **Edit menu** (change prices, add items, hide items).
+
+### Editing a placed order
+
+![Tally screen while editing an order](docs/edit-order.png)
+
+1. Orders tab → **Edit order**. The Tally tab opens showing that order's items, and the bar reads "Editing order #N".
+2. Tap to add items, press and hold to take one out, **Undo** for the last tap.
+3. **Save order** applies the changes. **Cancel** leaves the order exactly as it was.
+
+- The order keeps its number and the time it was first placed. Added items count in that hour on Insights, not the hour of the edit.
+- Nothing changes in the totals until **Save order** is pressed.
+- A new order that was half built when you pressed Edit is set aside and comes back, untouched, after Save or Cancel.
+- An order cannot be saved with no items. To cancel a whole order, use **Remove order**.
+- Items already in the order keep the price they were sold at; items added during the edit use today's menu price.
 
 Things worth knowing:
 
 - Nothing counts as sold until **Place order** is pressed. The order being built is saved on the phone, so closing the app does not lose it, but it is not in the totals or the backup until it is placed.
 - Order numbers start again from 1 each day. A removed order's number is not reused.
-- A placed order cannot be edited. To fix one, remove it on the Orders tab and place it again.
 - Sales recorded before the app tracked orders still count as sales, but they do not belong to an order.
 - A price change never alters past sales; each sale stores the price it was sold at.
 - A day runs midnight to midnight on the phone's clock. If the stall trades past midnight, those sales count toward the next day.
@@ -61,7 +74,7 @@ Things worth knowing:
 - Every tap is written to SQLite immediately, into the order being built. Placing the order turns its items into sales with `synced = 0`.
 - A backup uploads **one document per changed day** to `users/{uid}/days/{YYYY-MM-DD}`, containing that day's sales. Each sale carries its order id and number, so orders are backed up and restored with the sales. The menu goes to `users/{uid}/config/menu` when it has been edited.
 - Backup runs when you press **Back up now**, and by itself when the app is opened or brought to the foreground (at most once an hour, only if something changed and you are signed in).
-- Removing an order later marks that day as changed, and the day's document is uploaded again without it.
+- Removing or editing an order later marks that day as changed, and the day's document is uploaded again with the order as it now stands.
 - **Restore from cloud** adds sales that are missing on the phone. It never overwrites or deletes local sales, so it is safe to run twice. "Sales + menu" also replaces the phone's menu with the saved one.
 - Offline: backup fails after 20 seconds with a message, nothing is marked as sent, and the next attempt sends it.
 
@@ -97,21 +110,21 @@ The app was first called Momo Tally. The name shown on the phone is now Munch Me
 - Installing a newer APK over the old one keeps the database.
 - Before installing any update: **Back up now**, and keep the previous APK file.
 - If an update misbehaves, reinstall the previous APK over it. This works as long as the update did not change the database schema. If it did (see below), uninstall, install the old APK, sign in and **Restore from cloud**.
-- Schema changes go in `src/db/schema.ts` as a new `SCHEMA_V3` and an `if (version < 3 ...) { ... }` block. Never edit `SCHEMA_V1` or `SCHEMA_V2`; phones in use have already run them.
-- The orders update is schema version 2. It only adds columns and a table, and the first version's code still reads and writes the upgraded database, so reinstalling the first APK over it does not lose sales. Items left in an unplaced order would not be visible to the old version.
+- Schema changes go in `src/db/schema.ts` as a new `SCHEMA_V4` and an `if (version < 4 ...) { ... }` block. Never edit `SCHEMA_V1` to `SCHEMA_V3`; phones in use have already run them.
+- Orders are schema version 2 and order editing is version 3. Both only add columns and a table, so an older APK reinstalled over a newer database does not lose sales. Finish or cancel any edit first: an older version does not know about edits and would show a half-finished one as part of the new order.
 
 ## Project layout
 
 ```
 src/app/            screens (Expo Router)
-  (tabs)/index.tsx      Tally: build an order, place it
-  (tabs)/orders.tsx     Orders: the day's orders, remove one
+  (tabs)/index.tsx      Tally: build an order and place it; edit a placed order
+  (tabs)/orders.tsx     Orders: the day's orders, edit or remove one
   (tabs)/insights.tsx   Insights
   (tabs)/settings.tsx   More: backup + link to menu editor
   menu-editor.tsx       Edit menu
-src/db/             SQLite: schema, menu seed, orders (open order + placed orders), sales, insights queries
+src/db/             SQLite: schema, menu seed, orders (open order, placed orders, editing), sales, insights queries
 src/sync/           dayDocs.ts (SQLite <-> cloud documents), cloud.ts (Firebase calls), firebase.ts (config)
-src/components/     Card, Button, BarChart
+src/components/     Card, Button, BarChart, Toast
 src/lib/            dates, rupee formatting
 tests/              data-layer tests (menu seed, orders, upgrade, insights, sync, restore)
 firestore.rules     security rules to publish in the Firebase console
@@ -123,10 +136,10 @@ The starting menu is in `src/db/menuSeed.ts`. It is only read on first launch; a
 
 Tested here:
 
-- `npm run lint`, `npm run typecheck` and `npm test` pass (15 tests: menu seed and prices, building and placing orders, remove/undo/clear, removing an order, upgrading a phone from the first version, insights maths, price-change history, sync document building, tap-during-upload, account switch, restore, old backups, menu restore).
+- `npm run lint`, `npm run typecheck` and `npm test` pass (18 tests: menu seed and prices, building and placing orders, remove/undo/clear, removing an order, editing an order (add, remove, cancel, during a backup), upgrading a phone from earlier versions, insights maths, price-change history, sync document building, tap-during-upload, account switch, restore, old backups, menu restore).
 - The Android JavaScript bundle builds with `expo export`.
 - An EAS Android build with the `preview` profile completes and produces an APK.
-- A browser build was driven at phone size: building two orders and placing them, a tap made straight after placing, press-and-hold, undo, the open order surviving a reload, the Orders list and the order figures on Insights all matched.
+- A browser build was driven at phone size: building orders and placing them, a tap made straight after placing, press-and-hold, undo, editing an order (add, take out, save, cancel, a reload mid-edit, a tap straight after saving, a half-built new order set aside and brought back), the Orders list and the order figures on Insights all matched.
 
 Not tested:
 

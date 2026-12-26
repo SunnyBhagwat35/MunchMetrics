@@ -8,7 +8,19 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Toast, useToast } from '../../components/Toast';
 import { groupMenu, loadMenu } from '../../db/menu';
-import { addToCart, cartSummary, clearCart, dayOrderCount, nextOrderNumber, placeOrder, removeFromCart } from '../../db/orders';
+import {
+  addToCart,
+  cancelEdit,
+  cartSummary,
+  clearCart,
+  dayOrderCount,
+  getEditing,
+  nextOrderNumber,
+  placeOrder,
+  removeFromCart,
+  saveEdit,
+  type EditingOrder,
+} from '../../db/orders';
 import { dayTotals } from '../../db/sales';
 import type { MenuItem, MenuSection, Variant } from '../../db/types';
 import { dayKey, formatDay } from '../../lib/date';
@@ -28,6 +40,9 @@ export default function TallyScreen() {
   // Today so far (placed orders only).
   const [totals, setTotals] = useState({ qty: 0, revenue: 0, orders: 0 });
   const [orderNo, setOrderNo] = useState(1);
+  // Set while a placed order is open for editing (started from the Orders tab). The
+  // buttons and the bar then show that order instead of the new one being built.
+  const [editing, setEditing] = useState<EditingOrder | null>(null);
   const [placing, setPlacing] = useState(false);
   const [day, setDay] = useState(dayKey());
   const [loaded, setLoaded] = useState(false);
@@ -47,17 +62,18 @@ export default function TallyScreen() {
     return next;
   }, []);
 
-  /** Read the menu, the open order and today's totals from SQLite (the source of truth). */
+  /** Read the menu, the open order (or the order being edited) and today's totals from SQLite (the source of truth). */
   const read = useCallback(async () => {
     const today = dayKey();
+    const edit = await getEditing(db);
     const [items, open, t, orders, next] = await Promise.all([
       loadMenu(db),
-      cartSummary(db),
+      cartSummary(db, edit?.id ?? null),
       dayTotals(db, today),
       dayOrderCount(db, today),
       nextOrderNumber(db, today),
     ]);
-    return { today, items, open, totals: { ...t, orders }, next };
+    return { today, items, open, totals: { ...t, orders }, next, edit };
   }, [db]);
 
   const safeReload = useCallback(() => {
@@ -72,6 +88,7 @@ export default function TallyScreen() {
         setCart({ qty: data.open.qty, total: data.open.total });
         setTotals(data.totals);
         setOrderNo(data.next);
+        setEditing(data.edit);
         setDay(data.today);
         setLoaded(true);
       });
@@ -89,7 +106,14 @@ export default function TallyScreen() {
     return () => sub.remove();
   }, [safeReload]);
 
-  /** A tap adds one item to the open order. Nothing is sold until "Place order". */
+  /**
+   * Which order a tap belongs to, decided when the write runs (not when the button was
+   * pressed): a tap made straight after "Save order" then lands in the new order, because
+   * the save ahead of it in the queue has already closed the edit.
+   */
+  const target = useCallback(async () => (await getEditing(db))?.id ?? null, [db]);
+
+  /** A tap adds one item to the open order. Nothing is sold until "Place order" (or "Save order" when editing). */
   const onTap = useCallback(
     (item: MenuItem, variant: Variant) => {
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
@@ -97,19 +121,19 @@ export default function TallyScreen() {
       tapSeq.current += 1;
       setCounts((c) => ({ ...c, [variant.id]: (c[variant.id] ?? 0) + 1 }));
       setCart((c) => ({ qty: c.qty + 1, total: c.total + variant.price }));
-      enqueue(() => addToCart(db, item, variant)).catch(() => {
+      enqueue(async () => addToCart(db, item, variant, new Date(), await target())).catch(() => {
         flash(`Could not add ${item.name}. Tap again.`, true);
         safeReload(); // drop the optimistic count
       });
     },
-    [db, enqueue, flash, safeReload]
+    [db, enqueue, flash, safeReload, target]
   );
 
   /** Take one item back out of the open order: the last tap, or the last tap on one button. */
   const remove = useCallback(
     (variantId?: string) => {
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => undefined);
-      enqueue(() => removeFromCart(db, variantId))
+      enqueue(async () => removeFromCart(db, variantId, await target()))
         .then((removed) => {
           if (removed) {
             flash(`Removed 1 × ${removed.itemName}${removed.variantLabel ? ` (${removed.variantLabel})` : ''}`);
@@ -118,7 +142,7 @@ export default function TallyScreen() {
         })
         .catch(() => flash('Could not remove the item. Try again.', true));
     },
-    [db, enqueue, flash, safeReload]
+    [db, enqueue, flash, safeReload, target]
   );
 
   /** Turn the open order into sales and start a new, empty order. */
@@ -137,6 +161,33 @@ export default function TallyScreen() {
         setPlacing(false);
         safeReload();
       });
+  }, [db, enqueue, flash, safeReload]);
+
+  /** Apply the edit to the placed order and go back to the new order. */
+  const onSaveEdit = useCallback(() => {
+    setPlacing(true);
+    enqueue(() => saveEdit(db))
+      .then((saved) => {
+        if (saved) {
+          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
+          flash(`Order #${saved.number} updated · ${saved.qty} ${saved.qty === 1 ? 'item' : 'items'} · ${inr(saved.total)}`);
+        }
+      })
+      .catch(() => flash('Could not save the order. Nothing was changed; press Save order again.', true))
+      .finally(() => {
+        setPlacing(false);
+        safeReload();
+      });
+  }, [db, enqueue, flash, safeReload]);
+
+  /** Drop the edit. The placed order was never changed, so there is nothing to undo. */
+  const onCancelEdit = useCallback(() => {
+    enqueue(() => cancelEdit(db))
+      .then((order) => {
+        if (order) flash(`Order #${order.number} left as it was`);
+      })
+      .catch(() => flash('Could not close the edit. Try again.', true))
+      .finally(safeReload);
   }, [db, enqueue, flash, safeReload]);
 
   const onClear = useCallback(() => {
@@ -254,36 +305,70 @@ export default function TallyScreen() {
         ) : null}
       </ScrollView>
 
-      {/* The order being built. Always visible so the layout does not jump when the first item is added. */}
-      <View style={styles.orderBar}>
-        <View style={styles.orderText}>
-          <Text style={styles.orderTitle}>Order #{orderNo}</Text>
-          <Text style={styles.orderDetail} numberOfLines={1}>
-            {cart.qty === 0 ? 'Tap items to add' : `${cart.qty} ${cart.qty === 1 ? 'item' : 'items'} · ${inr(cart.total)}`}
-          </Text>
-        </View>
-        {cart.qty > 0 ? (
+      {editing ? (
+        // A placed order is open for editing: same bar, but it saves into that order.
+        <View style={[styles.orderBar, styles.orderBarEditing]}>
+          <View style={styles.orderText}>
+            <Text style={styles.orderTitle} numberOfLines={1}>
+              Editing order #{editing.number}
+              {editing.day !== day ? ` · ${formatDay(editing.day)}` : ''}
+            </Text>
+            <Text style={styles.orderDetail} numberOfLines={1}>
+              {cart.qty === 0 ? 'No items left' : `${cart.qty} ${cart.qty === 1 ? 'item' : 'items'} · ${inr(cart.total)}`}
+            </Text>
+          </View>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="Clear this order"
-            onPress={onClear}
+            accessibilityLabel={`Cancel editing order number ${editing.number}`}
+            onPress={onCancelEdit}
             disabled={placing}
             style={({ pressed }) => [styles.clear, pressed && styles.pressed]}
           >
-            <Text style={styles.clearText}>Clear</Text>
+            <Text style={styles.clearText}>Cancel</Text>
           </Pressable>
-        ) : null}
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`Place order number ${orderNo}`}
-          accessibilityState={{ disabled: cart.qty === 0 || placing, busy: placing }}
-          onPress={onPlace}
-          disabled={cart.qty === 0 || placing}
-          style={({ pressed }) => [styles.place, (cart.qty === 0 || placing) && styles.placeDisabled, pressed && styles.pressed]}
-        >
-          <Text style={styles.placeText}>Place order</Text>
-        </Pressable>
-      </View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Save order number ${editing.number}`}
+            accessibilityState={{ disabled: cart.qty === 0 || placing, busy: placing }}
+            onPress={onSaveEdit}
+            disabled={cart.qty === 0 || placing}
+            style={({ pressed }) => [styles.place, (cart.qty === 0 || placing) && styles.placeDisabled, pressed && styles.pressed]}
+          >
+            <Text style={styles.placeText}>Save order</Text>
+          </Pressable>
+        </View>
+      ) : (
+        // The order being built. Always visible so the layout does not jump when the first item is added.
+        <View style={styles.orderBar}>
+          <View style={styles.orderText}>
+            <Text style={styles.orderTitle}>Order #{orderNo}</Text>
+            <Text style={styles.orderDetail} numberOfLines={1}>
+              {cart.qty === 0 ? 'Tap items to add' : `${cart.qty} ${cart.qty === 1 ? 'item' : 'items'} · ${inr(cart.total)}`}
+            </Text>
+          </View>
+          {cart.qty > 0 ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Clear this order"
+              onPress={onClear}
+              disabled={placing}
+              style={({ pressed }) => [styles.clear, pressed && styles.pressed]}
+            >
+              <Text style={styles.clearText}>Clear</Text>
+            </Pressable>
+          ) : null}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Place order number ${orderNo}`}
+            accessibilityState={{ disabled: cart.qty === 0 || placing, busy: placing }}
+            onPress={onPlace}
+            disabled={cart.qty === 0 || placing}
+            style={({ pressed }) => [styles.place, (cart.qty === 0 || placing) && styles.placeDisabled, pressed && styles.pressed]}
+          >
+            <Text style={styles.placeText}>Place order</Text>
+          </Pressable>
+        </View>
+      )}
     </View>
   );
 }
@@ -538,6 +623,8 @@ const styles = StyleSheet.create({
     borderTopColor: colors.border,
     backgroundColor: colors.surface,
   },
+  // Yellow edge so it is obvious the bar is changing an existing order, not building a new one.
+  orderBarEditing: { borderTopWidth: 3, borderTopColor: colors.accent, backgroundColor: colors.surfaceAlt },
   orderText: { flex: 1 },
   orderTitle: { color: colors.accent, fontSize: 12, fontWeight: '800', letterSpacing: 0.5 },
   orderDetail: { color: colors.text, fontSize: 16, fontWeight: '800' },
